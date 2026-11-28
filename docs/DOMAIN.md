@@ -70,9 +70,14 @@ If you want the buttons to keep working only on the home Wi-Fi for now, leave
 
 ## 3. Protect the dashboard
 
-The app now has its **own single-user login page**, so it is already private without
-Cloudflare Access. Access is optional and adds a second factor (email OTP) in front of the
-app login. Pick one:
+The app has its **own single-user login page**, so it is already private without
+Cloudflare Access. Login is **mandatory for any non-loopback deployment**: the container
+sets `HOST=0.0.0.0`, and with an empty `AUTH_PASSWORD_HASH` the server now refuses to
+start rather than serving the dashboard to the LAN. Generate the hash with
+`node scripts/hash-password.mjs "…"` and put it in `AUTH_PASSWORD_HASH` (with
+`AUTH_USER`). `ALLOW_INSECURE=1` bypasses this guard and is only for localhost-only use.
+
+Access is optional and adds a second factor (email OTP) in front of the app login. Pick one:
 
 - **App login only** — skip this section. The domain shows the Ritual login page.
 - **App login + Cloudflare Access** — do the steps below for 2FA.
@@ -149,6 +154,8 @@ Then on the phone:
 - Notification URLs look like
   `https://…/a/checkin?id=no-sugar&done=1&date=2026-11-10&t=<token>`.
 - `/a/water` and `/a/checkin` return `401 Bad action token` without the correct `t=`.
+  They are also denied when login is enabled but `ACTION_TOKEN` is empty, so the action
+  routes can never bypass the dashboard login.
 - `/api/*` and the dashboard do **not** require it; they rely on Cloudflare Access (or
   LAN access).
 - Rotating the token: generate a new one, update `.env`, and `PUT /api/config`

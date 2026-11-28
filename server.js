@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { Store, dayKey } from './src/store.js';
+import { Store, dayKey, isValidDate } from './src/store.js';
 import { ReminderEngine } from './src/reminders.js';
 import { normalizeConfig } from './src/config.js';
 import { sendNtfy } from './src/ntfy.js';
@@ -47,6 +47,13 @@ const AUTH_HASH = process.env.AUTH_PASSWORD_HASH || '';
 const AUTH_USER = process.env.AUTH_USER || process.env.DASHBOARD_USER || (AUTH_HASH ? 'admin' : '');
 const AUTH_PASS = process.env.DASHBOARD_PASS || '';
 const AUTH_ENABLED = Boolean(AUTH_USER && (AUTH_HASH || AUTH_PASS));
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+if (!AUTH_ENABLED && !LOOPBACK_HOSTS.has(HOST) && process.env.ALLOW_INSECURE !== '1') {
+  console.error(`Refusing to start: login is disabled and HOST=${HOST} is not loopback.`);
+  console.error('Set AUTH_USER and AUTH_PASSWORD_HASH (generate one with `node scripts/hash-password.mjs "…"`)');
+  console.error('or bind HOST=127.0.0.1. ALLOW_INSECURE=1 is only for localhost-only use.');
+  process.exit(1);
+}
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const sessions = new Map();
 const loginAttempts = new Map();
@@ -71,14 +78,28 @@ function sendJson(res, status, payload) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
     'Content-Length': Buffer.byteLength(body),
   });
   res.end(body);
 }
 
 function sendText(res, status, body, type = 'text/html; charset=utf-8') {
-  res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+  res.writeHead(status, {
+    'Content-Type': type,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
   res.end(body);
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
 }
 
 async function readBody(req) {
@@ -371,12 +392,18 @@ function exportCsv() {
   return [header, ...rows].map((r) => r.map(csvEscape).join(',')).join('\n');
 }
 
-/** Notification action links carry ?t=…; no token configured means open (LAN only). */
+/**
+ * Notification action links carry ?t=…. With a token configured, compare it in
+ * constant time. Without one, /a/* is only open in local no-auth mode; when
+ * login auth is on, deny so the notification endpoints cannot bypass it.
+ */
 function actionAuthorized(req, url) {
-  const token = store.config.security?.actionToken;
-  if (!token) return true;
-  const supplied = url.searchParams.get('t') ?? req.headers['x-action-token'];
-  return supplied === token;
+  const token = store.config.security?.actionToken ?? '';
+  if (!token) return !AUTH_ENABLED;
+  const supplied = String(url.searchParams.get('t') ?? req.headers['x-action-token'] ?? '');
+  const a = Buffer.from(supplied);
+  const b = Buffer.from(token);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 async function handleWater(res, url) {
@@ -408,17 +435,18 @@ async function handleCheckin(req, res, url) {
   const doneRaw = url.searchParams.get('done');
   const date = url.searchParams.get('date') ?? dayKey();
   if (doneRaw === null) return sendJson(res, 400, { ok: false, error: 'Missing done=1|0' });
+  if (!isValidDate(date)) return sendJson(res, 400, { ok: false, error: 'Invalid date' });
   const done = doneRaw === '1' || doneRaw === 'true';
   const saved = await store.setHabit(id, done, date);
   if (!saved) return sendJson(res, 404, { ok: false, error: 'Unknown habit or date' });
 
   const wantsHtml = (req.headers.accept ?? '').includes('text/html');
   if (wantsHtml) {
-    const label = store.config.habits.find((h) => h.id === id)?.label ?? id;
+    const label = escapeHtml(store.config.habits.find((h) => h.id === id)?.label ?? id);
     return sendText(
       res,
       200,
-      `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:system-ui;background:#0b101c;color:#eef2ff;display:grid;place-items:center;height:100vh;margin:0"><div style="text-align:center"><div style="font-size:48px">${done ? '✅' : '📝'}</div><h2>${done ? 'Ticked' : 'Recorded'}</h2><p style="color:#8d97b2">${label} · ${date}</p></div></body>`,
+      `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:system-ui;background:#0b101c;color:#eef2ff;display:grid;place-items:center;height:100vh;margin:0"><div style="text-align:center"><div style="font-size:48px">${done ? '✅' : '📝'}</div><h2>${done ? 'Ticked' : 'Recorded'}</h2><p style="color:#8d97b2">${label} · ${escapeHtml(date)}</p></div></body>`,
     );
   }
   return sendJson(res, 200, { ok: true, id, done, date, snapshot: snapshot() });

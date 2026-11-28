@@ -83,8 +83,10 @@ Open <http://127.0.0.1:4322> and sign in with `AUTH_USER` / your password.
 
 - `NTFY_DRY_RUN=true` is the default: reminders are logged, not sent. Set it to `false`
   after you subscribe to the topic.
-- If `AUTH_USER` and `AUTH_PASSWORD_HASH` are both empty, the app runs without a login
-  (useful for local development only).
+- Login is **required** whenever `HOST` is not loopback (`127.0.0.1`, `localhost`,
+  `::1`). With no credentials on a non-loopback bind the server logs an error and exits
+  instead of exposing the dashboard. `ALLOW_INSECURE=1` disables that check and is only
+  for localhost-only use.
 
 Run the tests:
 
@@ -135,6 +137,8 @@ the phone is on the same Mac.
 ```bash
 cp .env.example .env
 # edit .env (AUTH_USER, AUTH_PASSWORD_HASH, NTFY_TOPIC, HEALTH_BASE_URL)
+# Auth is required here: compose binds HOST=0.0.0.0, and the server will not
+# start without AUTH_USER + AUTH_PASSWORD_HASH (node scripts/hash-password.mjs "…").
 
 docker compose up -d --build
 docker compose ps
@@ -198,8 +202,9 @@ Copy `.env.example` to `.env`. Env values seed the **first** boot; after
 | `HEALTH_WAKE` / `HEALTH_SLEEP` | `07:00` / `22:30` | Day window |
 | `HEALTH_WATER_GOAL` | `8` | Glasses per day |
 | `HEALTH_STEP_GOAL` | `8000` | Steps per day |
-| `AUTH_USER` | — | Single-user login username |
+| `AUTH_USER` | — | Single-user login username (required for non-loopback `HOST`) |
 | `AUTH_PASSWORD_HASH` | — | scrypt hash (`scrypt:salt:hash`) |
+| `ALLOW_INSECURE` | — | `1` skips the no-auth bind guard (localhost only) |
 | `HEALTH_WATCH_TOKEN` | — | Required by `POST /api/watch` |
 | `ACTION_TOKEN` | — | Protects `/a/water` and `/a/checkin` |
 | `DASHBOARD_USER` / `DASHBOARD_PASS` | — | Legacy plaintext fallback (dev only) |
@@ -225,7 +230,7 @@ node scripts/hash-password.mjs "your new password"
 - `POST /logout` (header button) destroys the session.
 - `/api/*` and static files require the session. `/api/health` and `/icon.svg` are public
   for healthchecks. `/a/*` uses `ACTION_TOKEN`, not the login, so notification buttons work
-  without a session.
+  without a session. When login is enabled, `/a/*` returns 401 unless `ACTION_TOKEN` is set.
 - No default credentials are included in this repository; `.env` is gitignored.
 - To change the password, update `AUTH_PASSWORD_HASH` and restart the process/container.
 
