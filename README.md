@@ -204,6 +204,7 @@ Copy `.env.example` to `.env`. Env values seed the **first** boot; after
 | `HEALTH_STEP_GOAL` | `8000` | Steps per day |
 | `AUTH_USER` | — | Single-user login username (required for non-loopback `HOST`) |
 | `AUTH_PASSWORD_HASH` | — | scrypt hash (`scrypt:salt:hash`) |
+| `TRUST_PROXY` | `0` | `1` trusts `CF-Connecting-IP` / `X-Forwarded-For` (trusted proxy only) |
 | `ALLOW_INSECURE` | — | `1` skips the no-auth bind guard (localhost only) |
 | `HEALTH_WATCH_TOKEN` | — | Required by `POST /api/watch` |
 | `ACTION_TOKEN` | — | Protects `/a/water` and `/a/checkin` |
@@ -226,7 +227,11 @@ node scripts/hash-password.mjs "your new password"
 
 - Sessions: random 32-byte ID, 7 days, `HttpOnly`, `SameSite=Lax`, `Secure` behind HTTPS.
   Sessions live in memory, so a restart logs you out.
-- 8 failed attempts per IP / 15 minutes are rejected.
+- 8 failed attempts per IP / 15 minutes are rejected. The client IP is read from
+  `CF-Connecting-IP` / `X-Forwarded-For` only when `TRUST_PROXY=1` (or the direct peer is
+  loopback); otherwise headers are ignored so they cannot be rotated to dodge the limit.
+  Enable `TRUST_PROXY` only when a trusted proxy is the sole entry point and the app port
+  is never exposed directly.
 - `POST /logout` (header button) destroys the session.
 - `/api/*` and static files require the session. `/api/health` and `/icon.svg` are public
   for healthchecks. `/a/*` uses `ACTION_TOKEN`, not the login, so notification buttons work

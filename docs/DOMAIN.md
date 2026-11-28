@@ -77,6 +77,10 @@ start rather than serving the dashboard to the LAN. Generate the hash with
 `node scripts/hash-password.mjs "…"` and put it in `AUTH_PASSWORD_HASH` (with
 `AUTH_USER`). `ALLOW_INSECURE=1` bypasses this guard and is only for localhost-only use.
 
+Cloudflare passes the real client IP in `CF-Connecting-IP`. Set `TRUST_PROXY=1` only if
+cloudflared is the **only** way to reach the app and port 4322 is not exposed directly;
+otherwise clients can spoof that header and bypass the login rate limit.
+
 Access is optional and adds a second factor (email OTP) in front of the app login. Pick one:
 
 - **App login only** — skip this section. The domain shows the Ritual login page.

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import crypto from 'node:crypto';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,6 +54,7 @@ function cleanEnv(extra) {
     'DASHBOARD_PASS',
     'WEATHER_STATE_FILE',
     'ALLOW_INSECURE',
+    'TRUST_PROXY',
   ]) {
     delete env[key];
   }
@@ -69,6 +71,43 @@ function startServer(env, label) {
   proc.stderr.on('data', () => {});
   procs.push(proc);
   return waitForServer(env.BASE, label);
+}
+
+function nonLoopbackIPv4() {
+  for (const entries of Object.values(os.networkInterfaces())) {
+    for (const entry of entries ?? []) {
+      if ((entry.family === 'IPv4' || entry.family === 4) && !entry.internal) {
+        return entry.address;
+      }
+    }
+  }
+  return null;
+}
+
+function postFrom(localAddress, pathname, fields, headers = {}) {
+  const body = new URLSearchParams(fields).toString();
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: AUTH_PORT,
+        path: pathname,
+        method: 'POST',
+        localAddress,
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Content-Length': Buffer.byteLength(body),
+          ...headers,
+        },
+      },
+      (res) => {
+        res.resume();
+        res.on('end', () => resolve({ status: res.statusCode, location: res.headers.location }));
+      },
+    );
+    req.on('error', reject);
+    req.end(body);
+  });
 }
 
 test.before(async () => {
@@ -143,4 +182,25 @@ test('action endpoints are denied when login is enabled but no action token is s
 
   const checkin = await fetch(`${AUTH_BASE}/a/checkin?id=sunlight&done=1`);
   assert.equal(checkin.status, 401);
+});
+
+test('untrusted X-Forwarded-For does not bypass the login rate limit', async (t) => {
+  const localAddress = nonLoopbackIPv4();
+  if (!localAddress) {
+    t.skip('no non-loopback IPv4 address available');
+    return;
+  }
+
+  let last;
+  for (let i = 0; i < 9; i += 1) {
+    last = await postFrom(
+      localAddress,
+      '/login',
+      { username: 'tester', password: 'wrong', next: '/' },
+      { 'X-Forwarded-For': `203.0.113.${i + 1}` },
+    );
+  }
+
+  assert.equal(last.status, 302);
+  assert.match(last.location, /^\/login\?error=rate/);
 });

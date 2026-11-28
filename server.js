@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { Store, dayKey, isValidDate } from './src/store.js';
 import { ReminderEngine } from './src/reminders.js';
@@ -47,6 +48,7 @@ const AUTH_HASH = process.env.AUTH_PASSWORD_HASH || '';
 const AUTH_USER = process.env.AUTH_USER || process.env.DASHBOARD_USER || (AUTH_HASH ? 'admin' : '');
 const AUTH_PASS = process.env.DASHBOARD_PASS || '';
 const AUTH_ENABLED = Boolean(AUTH_USER && (AUTH_HASH || AUTH_PASS));
+const TRUST_PROXY = process.env.TRUST_PROXY === '1';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 if (!AUTH_ENABLED && !LOOPBACK_HOSTS.has(HOST) && process.env.ALLOW_INSECURE !== '1') {
   console.error(`Refusing to start: login is disabled and HOST=${HOST} is not loopback.`);
@@ -57,6 +59,9 @@ if (!AUTH_ENABLED && !LOOPBACK_HOSTS.has(HOST) && process.env.ALLOW_INSECURE !==
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const sessions = new Map();
 const loginAttempts = new Map();
+const MAX_VERIFY_INFLIGHT = 2;
+let verifyInflight = 0;
+const scrypt = promisify(crypto.scrypt);
 
 const store = new Store(DATA_DIR);
 await store.init();
@@ -177,14 +182,14 @@ function sessionCookie(req, sid, maxAge) {
   return parts.join('; ');
 }
 
-function verifyPassword(password) {
+async function verifyPassword(password) {
   if (AUTH_HASH) {
     const [scheme, saltB64, hashB64] = AUTH_HASH.split(':');
     if (scheme !== 'scrypt' || !saltB64 || !hashB64) return false;
     try {
       const salt = Buffer.from(saltB64, 'base64');
       const expected = Buffer.from(hashB64, 'base64');
-      const actual = crypto.scryptSync(password, salt, expected.length);
+      const actual = await scrypt(password, salt, expected.length);
       return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
     } catch {
       return false;
@@ -198,11 +203,34 @@ function verifyPassword(password) {
   return false;
 }
 
+/** Compare two strings without leaking where they differ (length is still public). */
+function safeEqualString(a, b) {
+  const left = Buffer.from(String(a));
+  const right = Buffer.from(String(b));
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
+function normalizeIp(value) {
+  const ip = String(value ?? '').trim();
+  if (ip.startsWith('::ffff:')) return ip.slice(7);
+  if (ip === '::1') return '127.0.0.1';
+  return ip;
+}
+
+function isLoopback(ip) {
+  const value = normalizeIp(ip);
+  return value === '127.0.0.1' || value === 'localhost';
+}
+
 function clientIp(req) {
-  const forwarded = String(req.headers['cf-connecting-ip'] ?? req.headers['x-forwarded-for'] ?? '')
-    .split(',')[0]
-    .trim();
-  return forwarded || req.socket.remoteAddress || 'unknown';
+  const peer = normalizeIp(req.socket.remoteAddress);
+  if (TRUST_PROXY || isLoopback(peer)) {
+    const cf = normalizeIp(req.headers['cf-connecting-ip']);
+    if (cf) return cf;
+    const forwarded = normalizeIp(String(req.headers['x-forwarded-for'] ?? '').split(',')[0]);
+    if (forwarded) return forwarded;
+  }
+  return peer || 'unknown';
 }
 
 function loginBlocked(ip) {
@@ -230,8 +258,8 @@ function authorized(req) {
   return Boolean(getSession(req));
 }
 
-function redirect(res, location) {
-  res.writeHead(302, { Location: location, 'Cache-Control': 'no-store' });
+function redirect(res, location, status = 302) {
+  res.writeHead(status, { Location: location, 'Cache-Control': 'no-store' });
   res.end();
 }
 
@@ -481,7 +509,17 @@ const server = http.createServer(async (req, res) => {
       const ip = clientIp(req);
       if (loginBlocked(ip)) return redirect(res, '/login?error=rate');
       const form = await readForm(req);
-      if (form.user !== AUTH_USER || !verifyPassword(form.password)) {
+      if (verifyInflight >= MAX_VERIFY_INFLIGHT) return redirect(res, '/login?error=rate', 429);
+      verifyInflight += 1;
+      let okUser = false;
+      let okPass = false;
+      try {
+        okUser = safeEqualString(form.user, AUTH_USER);
+        okPass = await verifyPassword(form.password);
+      } finally {
+        verifyInflight -= 1;
+      }
+      if (!okUser || !okPass) {
         noteLoginFailure(ip);
         return redirect(res, `/login?error=1&next=${encodeURIComponent(form.next)}`);
       }
