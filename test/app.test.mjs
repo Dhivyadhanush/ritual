@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ReminderEngine } from '../src/reminders.js';
+import { signAction, verifyActionToken } from '../src/actions.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = 4450 + Math.floor(Math.random() * 200);
@@ -173,22 +174,30 @@ test('token-protected notification actions work and /api stays dashboard-only', 
   const denied = await json('/a/water?delta=1');
   assert.equal(denied.status, 401);
 
-  const ok = await json('/a/water?delta=1&t=secret-action', { method: 'POST' });
+  const waterToken = signAction('secret-action', '/a/water', { delta: '1' });
+  const ok = await json(`/a/water?delta=1&t=${waterToken}`, { method: 'POST' });
   assert.equal(ok.status, 200);
+
+  // The same token cannot be replayed for another path or another action.
+  const wrongPath = await json(`/a/checkin?id=no-fap&done=1&t=${waterToken}`, { method: 'POST' });
+  assert.equal(wrongPath.status, 401);
 
   const dash = await json('/api/water?delta=1', { method: 'POST' });
   assert.equal(dash.status, 200);
 
   const boot = await json('/api/bootstrap');
   const date = boot.body.state.date;
+  const checkinToken = signAction('secret-action', '/a/checkin', { id: 'no-fap', done: '1', date });
   const bad = await json(`/a/checkin?id=no-fap&done=1&date=${date}&t=wrong`);
   assert.equal(bad.status, 401);
-  const good = await json(`/a/checkin?id=no-fap&done=1&date=${date}&t=secret-action`, { method: 'POST' });
+  const tampered = await json(`/a/checkin?id=no-fap&done=1&date=2020-01-01&t=${checkinToken}`);
+  assert.equal(tampered.status, 401);
+  const good = await json(`/a/checkin?id=no-fap&done=1&date=${date}&t=${checkinToken}`, { method: 'POST' });
   assert.equal(good.status, 200);
   assert.equal(good.body.done, true);
 });
 
-test('notification actions use /a/ and carry the action token', () => {
+test('notification actions use /a/ and carry a signed, action-scoped token', () => {
   const engine = new ReminderEngine(
     {
       config: {
@@ -200,10 +209,26 @@ test('notification actions use /a/ and carry the action token', () => {
     null,
   );
   const checkin = engine.buildCheckin({ id: 'no-fap', emoji: '🚫', label: 'No Fap' }, new Date());
-  assert.match(checkin.actions[0].url, /^https:\/\/ritual\.example\/a\/checkin\?/);
-  assert.match(checkin.actions[0].url, /[?&]t=s3cret/);
+  const yes = new URL(checkin.actions[0].url);
+  const no = new URL(checkin.actions[1].url);
+  assert.equal(yes.pathname, '/a/checkin');
+  assert.equal(yes.searchParams.get('id'), 'no-fap');
+  assert.equal(yes.searchParams.get('done'), '1');
+  const yesToken = yes.searchParams.get('t');
+  assert.ok(yesToken, 'check-in action URL should carry a token');
+  assert.match(yesToken, /^v1\.\d+\.[A-Za-z0-9_-]+$/);
+  assert.notEqual(yesToken, 's3cret');
+  assert.equal(verifyActionToken('s3cret', yes.pathname, yes.searchParams, yesToken), true);
+  assert.notEqual(no.searchParams.get('t'), yesToken, 'each action gets its own token');
+
   const water = engine.actionsFor(new Date(), true);
-  assert.match(water[1].url, /\/a\/water\?delta=1&t=s3cret$/);
+  const glass = new URL(water[1].url);
+  assert.equal(glass.pathname, '/a/water');
+  assert.equal(glass.searchParams.get('delta'), '1');
+  const waterToken = glass.searchParams.get('t');
+  assert.ok(waterToken);
+  assert.equal(verifyActionToken('s3cret', glass.pathname, glass.searchParams, waterToken), true);
+  assert.equal(verifyActionToken('wrong-secret', glass.pathname, glass.searchParams, waterToken), false);
 });
 
 test('unknown endpoints and habits fail cleanly', async () => {

@@ -112,8 +112,9 @@ same hostname is the supported pattern.)
 
 Why: the ntfy app makes the button request from the phone with **no Cloudflare session**
 and no app login, so Access would return a login page and the button would fail. `/a/*`
-is already protected by a 48-character `ACTION_TOKEN` inside the URL, and it can only
-change water/habit state — it cannot read health data.
+is already protected by an expiring token signed with `ACTION_TOKEN` (the secret itself
+never appears in the URL), and it can only change water/habit state — it cannot read
+health data.
 
 If you skip Cloudflare Access entirely, no bypass is needed; `/a/*` is still token-guarded
 and the dashboard is protected by the Ritual login page.
@@ -132,11 +133,11 @@ endpoints.
 # Should show the app login page (302 to /login), or Access first if you enabled it
 curl -I https://ritual.example.com
 
-# Button endpoint without the token: 401
-curl -s -o /dev/null -w '%{http_code}\n' https://ritual.example.com/a/water?delta=0
+# Button endpoint without a valid signed token: 401
+curl -s -o /dev/null -w '%{http_code}\n' 'https://ritual.example.com/a/water?delta=0'
 
-# With the token it returns 200 (read it from your server, don't paste it around)
-ssh user@server 'cd /home/user/ritual && grep ACTION_TOKEN .env'
+# Tokens are minted inside each notification; there is no static value to copy.
+# Read the full URL from a notification (or generate one via the dashboard test).
 ```
 
 Then on the phone:
@@ -151,21 +152,25 @@ Then on the phone:
 
 ---
 
-## How the action token works
+## How action links work
 
-- `ACTION_TOKEN` is a 48-hex-character secret set once on your server (`.env`, mode 600, and
-  `data/config.json`, mode 600).
+- `ACTION_TOKEN` is an HMAC signing secret set once on your server (`.env`, mode 600, and
+  `data/config.json`, mode 600). Generate a strong random value, for example
+  `openssl rand -hex 32`.
 - Notification URLs look like
-  `https://…/a/checkin?id=no-sugar&done=1&date=2026-11-10&t=<token>`.
-- `/a/water` and `/a/checkin` return `401 Bad action token` without the correct `t=`.
+  `https://…/a/checkin?id=no-sugar&done=1&date=2026-11-10&t=v1.<exp>.<hmac>`.
+- The token covers the exact path and query parameters and expires after **7 days**.
+  Changing the habit, date, answer, or path invalidates it, so one notification’s token
+  cannot be replayed for another action.
+- `/a/water` and `/a/checkin` return `401 Bad action token` without a valid, unexpired `t=`.
   They are also denied when login is enabled but `ACTION_TOKEN` is empty, so the action
   routes can never bypass the dashboard login.
-- `/api/*` and the dashboard do **not** require it; they rely on Cloudflare Access (or
-  LAN access).
-- Rotating the token: generate a new one, update `.env`, and `PUT /api/config`
-  `{"security":{"actionToken":"…"}}`; old notifications stop working, new ones use it.
+- `/api/*` and the dashboard do **not** use it; they rely on Cloudflare Access (or LAN
+  access) plus the Ritual login.
+- Rotating the secret: generate a new one, update `.env`, and `PUT /api/config`
+  `{"security":{"actionToken":"…"}}`; old links stop working, new notifications use it.
 
-The token is intentionally not exposed in `/api/bootstrap` (only `actionTokenSet: true`).
+The secret is intentionally not exposed in `/api/bootstrap` (only `actionTokenSet: true`).
 
 ---
 
@@ -176,7 +181,7 @@ The token is intentionally not exposed in `/api/bootstrap` (only `actionTokenSet
 | Cloudflare 502 | Tunnel service URL is wrong. Use `http://172.17.0.1:4322`, not `localhost`. |
 | Cloudflare 1033 / tunnel offline | The tunnel container is down; check `docker ps` for `cloudflared`. |
 | Access login loop | Cookie/email policy issue; test in a private window. |
-| Notification buttons return 401 | Missing/old `t=` token. Generate new notifications (or rotate and update config). |
+| Notification buttons return 401 | Missing, expired, or tampered `t=` token. Generate new notifications (or rotate the secret and update config). |
 | Buttons return an Access login page | `/a/*` bypass missing or ordered after Allow. |
 | Dashboard loads but API 401 | Access session expired; refresh and log in. |
 | Dashboard is public | Access application not attached to the hostname. |

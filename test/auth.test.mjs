@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { signAction } from '../src/actions.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = 4650 + Math.floor(Math.random() * 200);
@@ -132,10 +133,15 @@ test('correct password creates a session that unlocks the app', async () => {
   assert.equal(pasted.status, 302);
   assert.equal(pasted.headers.get('location'), '/');
 
-  // Action buttons bypass the login but still need the action token.
+  // Action buttons bypass the login but still need a valid signed action token.
   const noToken = await fetch(`${BASE}/a/water?delta=0`, { method: 'POST' });
   assert.equal(noToken.status, 401);
-  const withToken = await fetch(`${BASE}/a/water?delta=0&t=${ACTION}`, { method: 'POST' });
+  const wrongToken = await fetch(`${BASE}/a/water?delta=0&t=${encodeURIComponent(ACTION)}`, {
+    method: 'POST',
+  });
+  assert.equal(wrongToken.status, 401);
+  const actionToken = signAction(ACTION, '/a/water', { delta: '0' });
+  const withToken = await fetch(`${BASE}/a/water?delta=0&t=${actionToken}`, { method: 'POST' });
   assert.equal(withToken.status, 200);
 
   const logout = await post('/logout', {}, cookie);

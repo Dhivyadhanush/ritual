@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { Store, dayKey, isValidDate } from './src/store.js';
 import { ReminderEngine } from './src/reminders.js';
+import { verifyActionToken } from './src/actions.js';
 import { normalizeConfig } from './src/config.js';
 import { sendNtfy } from './src/ntfy.js';
 import { motivationFor } from './src/motivation.js';
@@ -49,6 +50,7 @@ const AUTH_USER = process.env.AUTH_USER || process.env.DASHBOARD_USER || (AUTH_H
 const AUTH_PASS = process.env.DASHBOARD_PASS || '';
 const AUTH_ENABLED = Boolean(AUTH_USER && (AUTH_HASH || AUTH_PASS));
 const TRUST_PROXY = process.env.TRUST_PROXY === '1';
+const SECURE_COOKIES = process.env.SECURE_COOKIES === '1';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 if (!AUTH_ENABLED && !LOOPBACK_HOSTS.has(HOST) && process.env.ALLOW_INSECURE !== '1') {
   console.error(`Refusing to start: login is disabled and HOST=${HOST} is not loopback.`);
@@ -203,6 +205,7 @@ function getSession(req) {
 }
 
 function isSecure(req) {
+  if (SECURE_COOKIES) return true;
   const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim();
   return proto === 'https' || Boolean(req.socket.encrypted);
 }
@@ -452,17 +455,16 @@ function exportCsv() {
 }
 
 /**
- * Notification action links carry ?t=…. With a token configured, compare it in
- * constant time. Without one, /a/* is only open in local no-auth mode; when
- * login auth is on, deny so the notification endpoints cannot bypass it.
+ * Notification action links carry a `t=` token signed over the exact path and
+ * query (see src/actions.js). Without a configured secret, /a/* is only open in
+ * local no-auth mode; when login auth is on, deny so the notification
+ * endpoints cannot bypass it.
  */
 function actionAuthorized(req, url) {
-  const token = store.config.security?.actionToken ?? '';
-  if (!token) return !AUTH_ENABLED;
-  const supplied = String(url.searchParams.get('t') ?? req.headers['x-action-token'] ?? '');
-  const a = Buffer.from(supplied);
-  const b = Buffer.from(token);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  const secret = store.config.security?.actionToken ?? '';
+  if (!secret) return !AUTH_ENABLED;
+  const token = String(url.searchParams.get('t') ?? req.headers['x-action-token'] ?? '');
+  return verifyActionToken(secret, url.pathname, url.searchParams, token);
 }
 
 async function handleWater(res, url) {

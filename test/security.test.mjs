@@ -11,8 +11,10 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OPEN_PORT = 4850 + Math.floor(Math.random() * 100);
 const AUTH_PORT = 4950 + Math.floor(Math.random() * 100);
+const SECURE_PORT = 5050 + Math.floor(Math.random() * 100);
 const OPEN_BASE = `http://127.0.0.1:${OPEN_PORT}`;
 const AUTH_BASE = `http://127.0.0.1:${AUTH_PORT}`;
+const SECURE_BASE = `http://127.0.0.1:${SECURE_PORT}`;
 
 const PASSWORD = 'security-test-password';
 const salt = crypto.randomBytes(16);
@@ -33,6 +35,7 @@ const EXPECTED_CSP = [
 const procs = [];
 let openDir;
 let authDir;
+let secureDir;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -66,6 +69,7 @@ function cleanEnv(extra) {
     'WEATHER_STATE_FILE',
     'ALLOW_INSECURE',
     'TRUST_PROXY',
+    'SECURE_COOKIES',
   ]) {
     delete env[key];
   }
@@ -124,6 +128,7 @@ function postFrom(localAddress, pathname, fields, headers = {}) {
 test.before(async () => {
   openDir = await mkdtemp(path.join(os.tmpdir(), 'ritual-security-open-'));
   authDir = await mkdtemp(path.join(os.tmpdir(), 'ritual-security-auth-'));
+  secureDir = await mkdtemp(path.join(os.tmpdir(), 'ritual-security-secure-'));
   await startServer(
     cleanEnv({ PORT: String(OPEN_PORT), DATA_DIR: openDir, BASE: OPEN_BASE }),
     'open',
@@ -138,6 +143,17 @@ test.before(async () => {
     }),
     'auth',
   );
+  await startServer(
+    cleanEnv({
+      PORT: String(SECURE_PORT),
+      DATA_DIR: secureDir,
+      BASE: SECURE_BASE,
+      AUTH_USER: 'tester',
+      AUTH_PASSWORD_HASH: HASH,
+      SECURE_COOKIES: '1',
+    }),
+    'secure-cookies',
+  );
 });
 
 test.after(async () => {
@@ -145,6 +161,7 @@ test.after(async () => {
   await sleep(150);
   if (openDir) await rm(openDir, { recursive: true, force: true });
   if (authDir) await rm(authDir, { recursive: true, force: true });
+  if (secureDir) await rm(secureDir, { recursive: true, force: true });
 });
 
 test('check-in rejects non-date input and never reflects markup', async () => {
@@ -252,6 +269,34 @@ test('login page allows only its own inline script by hash', async () => {
   assert.ok(csp.includes("script-src 'self'"));
   assert.ok(csp.includes(`'sha256-${digest}'`), 'CSP hash must match the served inline script');
   assert.ok(!csp.includes("script-src 'self' 'unsafe-inline'"));
+});
+
+test('SECURE_COOKIES=1 forces Secure on session and logout cookies', async () => {
+  const login = await fetch(`${SECURE_BASE}/login`, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ username: 'tester', password: PASSWORD, next: '/' }).toString(),
+  });
+  assert.equal(login.status, 302);
+  const setCookie = login.headers.getSetCookie?.()[0] ?? login.headers.get('set-cookie');
+  assert.ok(setCookie, 'login should set a session cookie');
+  assert.match(setCookie, /^ritual_session=/);
+  assert.match(setCookie, /HttpOnly/);
+  assert.match(setCookie, /SameSite=Lax/);
+  assert.match(setCookie, /; Secure/, 'SECURE_COOKIES=1 must add Secure without a forwarded proto');
+
+  const session = setCookie.split(';')[0];
+  const logout = await fetch(`${SECURE_BASE}/logout`, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: { Cookie: session },
+  });
+  assert.equal(logout.status, 302);
+  const clearCookie = logout.headers.getSetCookie?.()[0] ?? logout.headers.get('set-cookie');
+  assert.ok(clearCookie, 'logout should clear the session cookie');
+  assert.match(clearCookie, /Max-Age=0/);
+  assert.match(clearCookie, /; Secure/);
 });
 
 test('watch ingest rejects a bad token and accepts header/query tokens', async () => {

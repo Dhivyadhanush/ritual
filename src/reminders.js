@@ -2,6 +2,7 @@ import { timeToMinutes } from './config.js';
 import { dayKey } from './store.js';
 import { readWeather } from './weather.js';
 import { motivationFor } from './motivation.js';
+import { signAction } from './actions.js';
 
 const MINUTE = 60_000;
 
@@ -66,17 +67,27 @@ export class ReminderEngine {
     return w?.date === dayKey(now) ? w : null;
   }
 
+  /**
+   * Build an /a/* link whose `t` is an HMAC over this exact action (path plus
+   * all parameters). Without a configured secret we stay unsigned; the server
+   * only accepts that in local no-auth mode.
+   */
+  actionUrl(base, pathname, params) {
+    const secret = this.store.config.security?.actionToken ?? '';
+    const query = new URLSearchParams(params);
+    if (secret) query.set('t', signAction(secret, pathname, query));
+    return `${base}${pathname}?${query.toString()}`;
+  }
+
   actionsFor(now, includeWater = false) {
     const base = this.store.config.ntfy.baseUrl;
     if (!base) return [];
-    const token = this.store.config.security?.actionToken ?? '';
-    const suffix = token ? `&t=${encodeURIComponent(token)}` : '';
     const actions = [{ action: 'view', label: 'Open dashboard', url: base, clear: true }];
     if (includeWater) {
       actions.push({
         action: 'http',
         label: '+1 glass',
-        url: `${base}/a/water?delta=1${suffix}`,
+        url: this.actionUrl(base, '/a/water', { delta: 1 }),
         method: 'POST',
         clear: true,
       });
@@ -156,23 +167,22 @@ export class ReminderEngine {
   /** A yes/no check-in: answering ticks that date in the monthly grid. */
   buildCheckin(habit, now) {
     const base = this.store.config.ntfy.baseUrl;
-    const token = this.store.config.security?.actionToken ?? '';
-    const suffix = token ? `&t=${encodeURIComponent(token)}` : '';
     const date = dayKey(now);
-    const id = encodeURIComponent(habit.id);
+    const yes = { id: habit.id, done: '1', date };
+    const no = { id: habit.id, done: '0', date };
     const actions = base
       ? [
           {
             action: 'http',
             label: '✅ Yes',
-            url: `${base}/a/checkin?id=${id}&done=1&date=${date}${suffix}`,
+            url: this.actionUrl(base, '/a/checkin', yes),
             method: 'POST',
             clear: true,
           },
           {
             action: 'http',
             label: '❌ Not today',
-            url: `${base}/a/checkin?id=${id}&done=0&date=${date}${suffix}`,
+            url: this.actionUrl(base, '/a/checkin', no),
             method: 'POST',
             clear: true,
           },

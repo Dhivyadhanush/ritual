@@ -205,9 +205,10 @@ Copy `.env.example` to `.env`. Env values seed the **first** boot; after
 | `AUTH_USER` | — | Single-user login username (required for non-loopback `HOST`) |
 | `AUTH_PASSWORD_HASH` | — | scrypt hash (`scrypt:salt:hash`) |
 | `TRUST_PROXY` | `0` | `1` trusts `CF-Connecting-IP` / `X-Forwarded-For` (trusted proxy only) |
+| `SECURE_COOKIES` | — | `1` always adds `Secure` to session cookies (HTTPS via a proxy that drops the protocol header) |
 | `ALLOW_INSECURE` | — | `1` skips the no-auth bind guard (localhost only) |
 | `HEALTH_WATCH_TOKEN` | — | Required by `POST /api/watch` |
-| `ACTION_TOKEN` | — | Protects `/a/water` and `/a/checkin` |
+| `ACTION_TOKEN` | — | HMAC signing secret for short-lived, action-scoped notification links |
 | `DASHBOARD_USER` / `DASHBOARD_PASS` | — | Legacy plaintext fallback (dev only) |
 | `WEATHER_STATE_FILE` | — | Optional weather snapshot |
 
@@ -226,7 +227,8 @@ node scripts/hash-password.mjs "your new password"
 ```
 
 - Sessions: random 32-byte ID, 7 days, `HttpOnly`, `SameSite=Lax`, `Secure` behind HTTPS.
-  Sessions live in memory, so a restart logs you out.
+  Set `SECURE_COOKIES=1` when the public site is HTTPS but the proxy does not forward
+  `X-Forwarded-Proto`. Sessions live in memory, so a restart logs you out.
 - 8 failed attempts per IP / 15 minutes are rejected. The client IP is read from
   `CF-Connecting-IP` / `X-Forwarded-For` only when `TRUST_PROXY=1` (or the direct peer is
   loopback); otherwise headers are ignored so they cannot be rotated to dodge the limit.
@@ -234,8 +236,9 @@ node scripts/hash-password.mjs "your new password"
   is never exposed directly.
 - `POST /logout` (header button) destroys the session.
 - `/api/*` and static files require the session. `/api/health` and `/icon.svg` are public
-  for healthchecks. `/a/*` uses `ACTION_TOKEN`, not the login, so notification buttons work
-  without a session. When login is enabled, `/a/*` returns 401 unless `ACTION_TOKEN` is set.
+  for healthchecks. `/a/*` uses tokens signed with `ACTION_TOKEN`, not the login, so
+  notification buttons work without a session. When login is enabled, `/a/*` returns 401
+  unless `ACTION_TOKEN` is set.
 - No default credentials are included in this repository; `.env` is gitignored.
 - To change the password, update `AUTH_PASSWORD_HASH` and restart the process/container.
 
@@ -251,7 +254,8 @@ node scripts/hash-password.mjs "your new password"
 
 For custom button URLs, set `HEALTH_BASE_URL` to an address the phone can reach (LAN IP,
 Tailscale name, or a public HTTPS URL). The app uses `/a/water` and `/a/checkin` with
-`ACTION_TOKEN`; these paths bypass the login by design.
+short-lived tokens signed by `ACTION_TOKEN` (7 days, bound to that exact action); these
+paths bypass the login by design.
 
 > **After changing `HEALTH_BASE_URL`, notifications already in your shade keep the old
 > URL.** Dismiss them and send a new test. Prefer HTTPS: iOS/Android may block cleartext
@@ -419,9 +423,10 @@ Back up `data/` (and `.env`) and you have everything. `data/`, `.env`, and
 npm test
 ```
 
-13 tests cover bootstrap, water, check-ins, backfill, watch ingest/token, CSV export,
-action-token endpoints, login/session/logout, and error handling. Each test starts an
-isolated server with a temporary data directory.
+32 tests cover bootstrap, water, check-ins, backfill, watch ingest/token, CSV export,
+signed action links (tampering, expiry, replay, wrong secret), login/session/logout,
+`SECURE_COOKIES`, and error handling. Each test starts an isolated server with a temporary
+data directory.
 
 ---
 
