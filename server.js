@@ -78,12 +78,43 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
+const SECURITY_HEADERS = {
+  'Content-Security-Policy': [
+    "default-src 'self'",
+    "img-src 'self' data:",
+    "style-src 'self' 'unsafe-inline'",
+    "script-src 'self'",
+    "connect-src 'self'",
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+  ].join('; '),
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'X-Content-Type-Options': 'nosniff',
+};
+
+/**
+ * login.html has one inline script (query-param handling and the password
+ * toggle). Allow exactly that script by hash instead of weakening script-src
+ * for every page. test/security.test.mjs recomputes the hash from
+ * public/login.html, so a stale value fails the suite.
+ */
+const LOGIN_SCRIPT_HASH = "'sha256-Jni6UTz3FBlqa/1fc8t6aBU7jgEuefLiNY+DuxfK/yE='";
+const LOGIN_HEADERS = {
+  ...SECURITY_HEADERS,
+  'Content-Security-Policy': SECURITY_HEADERS['Content-Security-Policy'].replace(
+    "script-src 'self'",
+    `script-src 'self' ${LOGIN_SCRIPT_HASH}`,
+  ),
+};
+
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
+    ...SECURITY_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
     'Content-Length': Buffer.byteLength(body),
   });
   res.end(body);
@@ -91,9 +122,9 @@ function sendJson(res, status, payload) {
 
 function sendText(res, status, body, type = 'text/html; charset=utf-8') {
   res.writeHead(status, {
+    ...SECURITY_HEADERS,
     'Content-Type': type,
     'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
   });
   res.end(body);
 }
@@ -356,7 +387,7 @@ async function serveStatic(req, res, pathname) {
   try {
     const data = await readFile(file);
     const type = MIME[path.extname(file)] ?? 'application/octet-stream';
-    res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache' });
+    res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': type, 'Cache-Control': 'no-cache' });
     res.end(data);
   } catch {
     sendText(res, 404, 'Not found', 'text/plain');
@@ -497,7 +528,11 @@ const server = http.createServer(async (req, res) => {
       try {
         const html = await readFile(path.join(PUBLIC_DIR, 'login.html'), 'utf8');
         const user = AUTH_USER.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.writeHead(200, {
+          ...LOGIN_HEADERS,
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
         return res.end(html.replaceAll('{{USERNAME}}', user));
       } catch {
         return sendText(res, 500, 'Login page missing', 'text/plain');
@@ -610,8 +645,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/watch') {
       const token = store.config.watch.token;
       if (token) {
-        const supplied = req.headers['x-watch-token'] ?? url.searchParams.get('token');
-        if (supplied !== token) return sendJson(res, 401, { ok: false, error: 'Bad watch token' });
+        const supplied = String(req.headers['x-watch-token'] ?? url.searchParams.get('token') ?? '');
+        if (!safeEqualString(supplied, token)) {
+          return sendJson(res, 401, { ok: false, error: 'Bad watch token' });
+        }
       }
       const body = await readBody(req);
       const metrics = {

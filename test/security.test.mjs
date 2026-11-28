@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import os from 'node:os';
@@ -18,6 +18,17 @@ const PASSWORD = 'security-test-password';
 const salt = crypto.randomBytes(16);
 const hash = crypto.scryptSync(PASSWORD, salt, 32);
 const HASH = `scrypt:${salt.toString('base64')}:${hash.toString('base64')}`;
+const WATCH_TOKEN = 'watch-test-token';
+const EXPECTED_CSP = [
+  "default-src 'self'",
+  "img-src 'self' data:",
+  "style-src 'self' 'unsafe-inline'",
+  "script-src 'self'",
+  "connect-src 'self'",
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+].join('; ');
 
 const procs = [];
 let openDir;
@@ -203,4 +214,82 @@ test('untrusted X-Forwarded-For does not bypass the login rate limit', async (t)
 
   assert.equal(last.status, 302);
   assert.match(last.location, /^\/login\?error=rate/);
+});
+
+function assertSecurityHeaders(res) {
+  assert.equal(res.headers.get('content-security-policy'), EXPECTED_CSP);
+  assert.equal(res.headers.get('x-frame-options'), 'DENY');
+  assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+}
+
+test('security headers are set on JSON and static HTML responses', async () => {
+  const json = await fetch(`${OPEN_BASE}/api/health`);
+  assert.equal(json.status, 200);
+  assertSecurityHeaders(json);
+  await json.json();
+
+  const html = await fetch(`${OPEN_BASE}/`);
+  assert.equal(html.status, 200);
+  assert.match(html.headers.get('content-type'), /^text\/html/);
+  assertSecurityHeaders(html);
+  const body = await html.text();
+  assert.match(body, /<script src="\/app\.js"/);
+});
+
+test('login page allows only its own inline script by hash', async () => {
+  const res = await fetch(`${AUTH_BASE}/login`);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('x-frame-options'), 'DENY');
+  assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+
+  const html = await readFile(path.join(ROOT, 'public/login.html'), 'utf8');
+  const inline = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1];
+  assert.ok(inline, 'login.html is expected to keep its inline script');
+  const digest = crypto.createHash('sha256').update(inline).digest('base64');
+
+  const csp = res.headers.get('content-security-policy');
+  assert.ok(csp.includes("script-src 'self'"));
+  assert.ok(csp.includes(`'sha256-${digest}'`), 'CSP hash must match the served inline script');
+  assert.ok(!csp.includes("script-src 'self' 'unsafe-inline'"));
+});
+
+test('watch ingest rejects a bad token and accepts header/query tokens', async () => {
+  const saved = await fetch(`${OPEN_BASE}/api/config`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ config: { watch: { token: WATCH_TOKEN } } }),
+  });
+  assert.equal(saved.status, 200);
+  const config = await saved.json();
+  assert.equal(config.config.watch.tokenSet, true);
+
+  const post = (pathname, headers = {}) =>
+    fetch(`${OPEN_BASE}${pathname}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify({ steps: 1234 }),
+    });
+
+  const missing = await post('/api/watch');
+  assert.equal(missing.status, 401);
+
+  const wrong = await post('/api/watch', { 'X-Watch-Token': `${WATCH_TOKEN}-nope` });
+  assert.equal(wrong.status, 401);
+
+  const viaHeader = await post('/api/watch', { 'X-Watch-Token': WATCH_TOKEN });
+  assert.equal(viaHeader.status, 200);
+  const headerBody = await viaHeader.json();
+  assert.equal(headerBody.ok, true);
+  assert.equal(headerBody.watch.steps, 1234);
+
+  const viaQuery = await post(`/api/watch?token=${encodeURIComponent(WATCH_TOKEN)}`);
+  assert.equal(viaQuery.status, 200);
+  const queryBody = await viaQuery.json();
+  assert.equal(queryBody.watch.steps, 1234);
+
+  for (const name of ['state.json', 'logs.json', 'config.json']) {
+    const mode = (await stat(path.join(openDir, name))).mode & 0o777;
+    assert.equal(mode, 0o600, `${name} should not be world-readable`);
+  }
 });

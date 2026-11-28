@@ -100,7 +100,7 @@ export class Store {
     await this.rollover();
   }
 
-  async writeAtomic(file, data, mode = 0o644) {
+  async writeAtomic(file, data, mode = 0o600) {
     const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
     await writeFile(tmp, JSON.stringify(data, null, 2), { encoding: 'utf8', mode });
     await rename(tmp, file);
